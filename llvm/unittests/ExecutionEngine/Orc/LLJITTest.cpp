@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
+#include "OrcTestCommon.h"
 #include "llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -16,6 +17,8 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
+#include "llvm/IRReader/IRReader.h"
+#include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
@@ -109,6 +112,77 @@ TEST(LLJITTest, ColocatingSlabAllocatorForcesJITLink) {
   }
 
   compileRunAndCheck42(**J);
+}
+
+class LLJITPlatformTest : public testing::Test {
+protected:
+  void SetUp() override {
+    OrcNativeTarget::initialize();
+    auto JOrErr = LLJITBuilder().create();
+    if (!JOrErr) {
+      consumeError(JOrErr.takeError());
+      GTEST_SKIP();
+    }
+    J = std::move(*JOrErr);
+  }
+
+  ThreadSafeModule parseModule(StringRef Source, StringRef Name) {
+    auto Ctx = std::make_unique<LLVMContext>();
+    SMDiagnostic Err;
+    auto M = parseIR(MemoryBufferRef(Source, Name), Err, *Ctx);
+    if (!M) {
+      Err.print("LLJITTest", errs());
+      return ThreadSafeModule();
+    }
+    M->setTargetTriple(J->getTargetTriple());
+    M->setDataLayout(J->getDataLayout());
+    return ThreadSafeModule(std::move(M), std::move(Ctx));
+  }
+
+  Expected<int> readInt(StringRef Name) {
+    auto Sym = J->lookup(Name);
+    if (!Sym)
+      return Sym.takeError();
+    return *Sym->toPtr<int *>();
+  }
+
+  std::unique_ptr<LLJIT> J;
+};
+
+// A module whose initializer records that it ran.
+const char *CtorSetsRan = R"(
+  @ran = global i32 0
+  define internal void @ctor() {
+    store i32 1, ptr @ran
+    ret void
+  }
+  @llvm.global_ctors = appending global [1 x { i32, ptr, ptr }]
+      [{ i32, ptr, ptr } { i32 65535, ptr @ctor, ptr null }]
+)";
+
+TEST_F(LLJITPlatformTest, InitializeAfterRemovedModule) {
+  auto &JD = J->getMainJITDylib();
+
+  // Materialize the module through a lookup, so that its init function is
+  // registered, then remove it before initialize runs.
+  const char *FooAndCtor = R"(
+    define i32 @foo() {
+      ret i32 1
+    }
+    define internal void @ctor() {
+      ret void
+    }
+    @llvm.global_ctors = appending global [1 x { i32, ptr, ptr }]
+        [{ i32, ptr, ptr } { i32 65535, ptr @ctor, ptr null }]
+  )";
+  auto RT = JD.createResourceTracker();
+  cantFail(J->addIRModule(RT, parseModule(FooAndCtor, "A")));
+  EXPECT_THAT_EXPECTED(J->lookup("foo"), Succeeded());
+  EXPECT_THAT_ERROR(RT->remove(), Succeeded());
+
+  cantFail(J->addIRModule(parseModule(CtorSetsRan, "B")));
+  EXPECT_THAT_ERROR(J->initialize(JD), Succeeded());
+  EXPECT_THAT_EXPECTED(readInt("ran"), HasValue(1));
 }
 
 } // namespace
