@@ -763,10 +763,12 @@ llvm::Error Interpreter::Execute(PartialTranslationUnit &T) {
   }
   // FIXME: Add a callback to retain the llvm::Module once the JIT is done.
   if (auto Err = IncrExecutor->addModule(T))
-    return Err;
+    return llvm::joinErrors(std::move(Err), IncrExecutor->removeModule(T));
 
+  // The failed input's symbols are in the error state. Remove them so that
+  // the next input can define them again.
   if (auto Err = IncrExecutor->runCtors())
-    return Err;
+    return llvm::joinErrors(std::move(Err), IncrExecutor->removeModule(T));
 
   return llvm::Error::success();
 }
