@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
+#include "llvm/ExecutionEngine/Orc/AbsoluteSymbols.h"
 #include "llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -109,6 +110,67 @@ TEST(LLJITTest, ColocatingSlabAllocatorForcesJITLink) {
   }
 
   compileRunAndCheck42(**J);
+}
+
+static int InitFunctionRuns = 0;
+static int DeInitFunctionRuns = 0;
+static void countInitFunctionRun() { ++InitFunctionRuns; }
+static void countDeInitFunctionRun() { ++DeInitFunctionRuns; }
+
+// Tests of the generic IR platform.
+class LLJITPlatformTest : public testing::Test {
+protected:
+  void SetUp() override {
+    InitializeNativeTarget();
+    InitializeNativeTargetAsmPrinter();
+
+    auto JOrErr =
+        LLJITBuilder().setPlatformSetUp(setUpGenericLLVMIRPlatform).create();
+    if (!JOrErr) {
+      consumeError(JOrErr.takeError());
+      GTEST_SKIP() << "Could not create an LLJIT for the host";
+    }
+    J = std::move(*JOrErr);
+
+    // A bare JITDylib has no standard library module for the platform to
+    // compile, so a test that defines only absolute symbols runs no JIT'd code.
+    JD = &J->getExecutionSession().createBareJITDylib("bare");
+
+    InitFunctionRuns = 0;
+    DeInitFunctionRuns = 0;
+  }
+
+  // Define an init function and a deinit function under the names that the
+  // platform recognizes. Absolute symbols stand in for an object file that
+  // carries such functions.
+  Error defineInitAndDeInitFunctions(ResourceTrackerSP RT, StringRef Id) {
+    auto Flags = JITSymbolFlags::Exported | JITSymbolFlags::Callable;
+    SymbolMap Functions;
+    Functions[J->mangleAndIntern(("__orc_init_func." + Id).str())] = {
+        ExecutorAddr::fromPtr(&countInitFunctionRun), Flags};
+    Functions[J->mangleAndIntern(("__orc_deinit_func." + Id).str())] = {
+        ExecutorAddr::fromPtr(&countDeInitFunctionRun), Flags};
+    return JD->define(absoluteSymbols(std::move(Functions)), std::move(RT));
+  }
+
+  std::unique_ptr<LLJIT> J;
+  JITDylib *JD = nullptr;
+};
+
+// The platform keeps the names of a unit that was removed. Adding the unit
+// again registers the same names a second time.
+TEST_F(LLJITPlatformTest, RunInitAndDeInitFunctionsAddedAgainAfterRemoval) {
+  auto RT = JD->createResourceTracker();
+  ASSERT_THAT_ERROR(defineInitAndDeInitFunctions(RT, "A"), Succeeded());
+  ASSERT_THAT_ERROR(RT->remove(), Succeeded());
+  ASSERT_THAT_ERROR(
+      defineInitAndDeInitFunctions(JD->getDefaultResourceTracker(), "A"),
+      Succeeded());
+
+  EXPECT_THAT_ERROR(J->initialize(*JD), Succeeded());
+  EXPECT_EQ(InitFunctionRuns, 1);
+  EXPECT_THAT_ERROR(J->deinitialize(*JD), Succeeded());
+  EXPECT_EQ(DeInitFunctionRuns, 1);
 }
 
 } // namespace

@@ -1709,6 +1709,46 @@ TEST_F(CoreAPIsStandardTest, TestMaterializeWeakSymbol) {
   cantFail(FooR->notifyEmitted({}));
 }
 
+// Build the lookup sets of a platform that recorded two names twice: Defined,
+// which is required, and Missing, which is weakly referenced.
+static DenseMap<JITDylib *, SymbolLookupSet>
+initSymbolsNamedTwice(JITDylib &JD, const SymbolStringPtr &Defined,
+                      const SymbolStringPtr &Missing) {
+  DenseMap<JITDylib *, SymbolLookupSet> InitSyms;
+  for (int I = 0; I != 2; ++I) {
+    InitSyms[&JD].add(Defined);
+    InitSyms[&JD].add(Missing, SymbolLookupFlags::WeaklyReferencedSymbol);
+  }
+  return InitSyms;
+}
+
+TEST_F(CoreAPIsStandardTest, LookupInitSymbolsWithDuplicateNames) {
+  cantFail(JD.define(absoluteSymbols({{Foo, FooSym}})));
+
+  auto Result =
+      Platform::lookupInitSymbols(ES, initSymbolsNamedTwice(JD, Foo, Bar));
+
+  ASSERT_THAT_EXPECTED(Result, Succeeded());
+  ASSERT_EQ(Result->count(&JD), 1U);
+  auto &Symbols = (*Result)[&JD];
+  EXPECT_EQ(Symbols.size(), 1U);
+  EXPECT_EQ(Symbols[Foo].getAddress(), FooSym.getAddress());
+}
+
+TEST_F(CoreAPIsStandardTest, LookupInitSymbolsAsyncWithDuplicateNames) {
+  cantFail(JD.define(absoluteSymbols({{Foo, FooSym}})));
+
+  bool Completed = false;
+  Platform::lookupInitSymbolsAsync(
+      [&](Error Err) {
+        EXPECT_THAT_ERROR(std::move(Err), Succeeded());
+        Completed = true;
+      },
+      ES, initSymbolsNamedTwice(JD, Foo, Bar));
+
+  EXPECT_TRUE(Completed);
+}
+
 static bool linkOrdersEqual(const std::vector<JITDylibSP> &LHS,
                             ArrayRef<JITDylib *> RHS) {
   if (LHS.size() != RHS.size())

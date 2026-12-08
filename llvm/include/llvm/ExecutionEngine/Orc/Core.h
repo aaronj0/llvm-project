@@ -1046,6 +1046,10 @@ public:
   /// A utility function for looking up initializer symbols. Performs a blocking
   /// lookup for the given symbols in each of the given JITDylibs.
   ///
+  /// A set may name a symbol more than once. A platform keeps the names of a
+  /// removed unit, so a unit that is added again under the same name is listed
+  /// twice. Entries that share a name are merged before the lookup.
+  ///
   /// Note: This function is deprecated and will be removed in the near future.
   static Expected<DenseMap<JITDylib *, SymbolMap>>
   lookupInitSymbols(ExecutionSession &ES,
@@ -1053,6 +1057,7 @@ public:
 
   /// Performs an async lookup for the given symbols in each of the given
   /// JITDylibs, calling the given handler once all lookups have completed.
+  /// Entries that share a name are merged, as in lookupInitSymbols.
   static void
   lookupInitSymbolsAsync(unique_function<void(Error)> OnComplete,
                          ExecutionSession &ES,

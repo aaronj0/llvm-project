@@ -1457,6 +1457,8 @@ Expected<DenseMap<JITDylib *, SymbolMap>> Platform::lookupInitSymbols(
   for (auto &KV : InitSyms) {
     auto *JD = KV.first;
     auto Names = std::move(KV.second);
+    // ExecutionSession::lookup requires a duplicate-free set.
+    Names.mergeEntries();
     ES.lookup(
         LookupKind::Static,
         JITDylibSearchOrder({{JD, JITDylibLookupFlags::MatchAllSymbols}}),
@@ -1518,6 +1520,8 @@ void Platform::lookupInitSymbolsAsync(
   for (auto &KV : InitSyms) {
     auto *JD = KV.first;
     auto Names = std::move(KV.second);
+    // ExecutionSession::lookup requires a duplicate-free set.
+    Names.mergeEntries();
     ES.lookup(
         LookupKind::Static,
         JITDylibSearchOrder({{JD, JITDylibLookupFlags::MatchAllSymbols}}),
