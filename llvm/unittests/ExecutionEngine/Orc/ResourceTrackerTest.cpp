@@ -9,6 +9,7 @@
 #include "OrcTestCommon.h"
 #include "llvm/ADT/FunctionExtras.h"
 #include "llvm/Config/llvm-config.h"
+#include "llvm/ExecutionEngine/Orc/AbsoluteSymbols.h"
 #include "llvm/ExecutionEngine/Orc/Core.h"
 #include "llvm/ExecutionEngine/Orc/Shared/OrcError.h"
 #include "llvm/Testing/Support/Error.h"
@@ -447,6 +448,25 @@ TEST_F(ResourceTrackerStandardTest,
 
   cantFail(FooMR->notifyResolved({{Foo, FooSym}}));
   cantFail(FooMR->notifyEmitted({}));
+}
+
+TEST_F(ResourceTrackerStandardTest, RemoveSymbolByNameAndRemoveTracker) {
+  // A symbol that is removed by name no longer belongs to its tracker.
+  auto FooRT = JD.createResourceTracker();
+  cantFail(JD.define(absoluteSymbols({{Foo, FooSym}}), FooRT));
+  cantFail(JD.remove({Foo}));
+
+  // Foo is defined again under a second tracker and outlives the first one.
+  auto NewFooRT = JD.createResourceTracker();
+  cantFail(JD.define(absoluteSymbols({{Foo, FooSym}}), NewFooRT));
+  cantFail(FooRT->remove());
+  auto SymFlags = cantFail(ES.lookupFlags(
+      LookupKind::Static,
+      {{&JD, JITDylibLookupFlags::MatchExportedSymbolsOnly}},
+      SymbolLookupSet(Foo, SymbolLookupFlags::WeaklyReferencedSymbol)));
+
+  EXPECT_EQ(SymFlags.size(), 1U)
+      << "Foo should still be defined under the second tracker";
 }
 
 } // namespace

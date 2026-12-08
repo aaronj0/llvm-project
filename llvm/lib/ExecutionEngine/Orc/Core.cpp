@@ -1092,6 +1092,12 @@ Error JITDylib::remove(const SymbolNameSet &Names) {
       Symbols.erase(Name);
     }
 
+    // The removed symbols no longer belong to a tracker.
+    for (auto &KV : TrackerSymbols)
+      llvm::erase_if(KV.second, [&](const SymbolStringPtr &Name) {
+        return Names.count(Name);
+      });
+
     shrinkMaterializationInfoMemory();
 
     return Error::success();
