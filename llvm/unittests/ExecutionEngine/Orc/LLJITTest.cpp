@@ -7,6 +7,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
+#include "OrcTestCommon.h"
+#include "llvm/ExecutionEngine/Orc/AbsoluteSymbols.h"
 #include "llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -109,6 +111,114 @@ TEST(LLJITTest, ColocatingSlabAllocatorForcesJITLink) {
   }
 
   compileRunAndCheck42(**J);
+}
+
+static int InitFunctionRuns = 0;
+static int DeInitFunctionRuns = 0;
+static void countInitFunctionRun() { ++InitFunctionRuns; }
+static void countDeInitFunctionRun() { ++DeInitFunctionRuns; }
+
+// Tests of the generic IR platform.
+class LLJITPlatformTest : public testing::Test {
+protected:
+  void SetUp() override {
+    InitializeNativeTarget();
+    InitializeNativeTargetAsmPrinter();
+
+    auto JOrErr =
+        LLJITBuilder().setPlatformSetUp(setUpGenericLLVMIRPlatform).create();
+    if (!JOrErr) {
+      consumeError(JOrErr.takeError());
+      GTEST_SKIP() << "Could not create an LLJIT for the host";
+    }
+    J = std::move(*JOrErr);
+
+    // A bare JITDylib has no standard library module for the platform to
+    // compile, so a test that defines only absolute symbols runs no JIT'd code.
+    JD = &J->getExecutionSession().createBareJITDylib("bare");
+
+    InitFunctionRuns = 0;
+    DeInitFunctionRuns = 0;
+  }
+
+  // Define an init function and a deinit function under the names that the
+  // platform recognizes. Absolute symbols stand in for an object file that
+  // carries such functions.
+  Error defineInitAndDeInitFunctions(ResourceTrackerSP RT, StringRef Id) {
+    auto Flags = JITSymbolFlags::Exported | JITSymbolFlags::Callable;
+    SymbolMap Functions;
+    Functions[J->mangleAndIntern(("__orc_init_func." + Id).str())] = {
+        ExecutorAddr::fromPtr(&countInitFunctionRun), Flags};
+    Functions[J->mangleAndIntern(("__orc_deinit_func." + Id).str())] = {
+        ExecutorAddr::fromPtr(&countDeInitFunctionRun), Flags};
+    return JD->define(absoluteSymbols(std::move(Functions)), std::move(RT));
+  }
+
+  // Define an init function whose unit fails to materialize.
+  Error defineFailingInitFunction(ResourceTrackerSP RT, StringRef Id) {
+    SymbolFlagsMap Functions;
+    Functions[J->mangleAndIntern(("__orc_init_func." + Id).str())] =
+        JITSymbolFlags::Exported | JITSymbolFlags::Callable;
+    return JD->define(std::make_unique<SimpleMaterializationUnit>(
+                          std::move(Functions),
+                          [](std::unique_ptr<MaterializationResponsibility> R) {
+                            R->failMaterialization();
+                          }),
+                      std::move(RT));
+  }
+
+  std::unique_ptr<LLJIT> J;
+  JITDylib *JD = nullptr;
+};
+
+// A unit that is removed takes its init and deinit functions with it. The
+// platform skips their names.
+TEST_F(LLJITPlatformTest, InitializeAfterRemovingUnit) {
+  auto RT = JD->createResourceTracker();
+  ASSERT_THAT_ERROR(defineInitAndDeInitFunctions(RT, "A"), Succeeded());
+  ASSERT_THAT_ERROR(RT->remove(), Succeeded());
+
+  EXPECT_THAT_ERROR(J->initialize(*JD), Succeeded());
+  EXPECT_EQ(InitFunctionRuns, 0);
+}
+
+TEST_F(LLJITPlatformTest, DeinitializeAfterRemovingInitializedUnit) {
+  auto RT = JD->createResourceTracker();
+  ASSERT_THAT_ERROR(defineInitAndDeInitFunctions(RT, "A"), Succeeded());
+  ASSERT_THAT_ERROR(J->initialize(*JD), Succeeded());
+  ASSERT_THAT_ERROR(RT->remove(), Succeeded());
+
+  EXPECT_THAT_ERROR(J->deinitialize(*JD), Succeeded());
+  EXPECT_EQ(DeInitFunctionRuns, 0);
+}
+
+// A unit that fails to materialize fails the initialization of its JITDylib.
+// Once the unit is removed, the functions registered beside it run.
+TEST_F(LLJITPlatformTest, InitializeAfterRemovingFailedUnit) {
+  ASSERT_THAT_ERROR(
+      defineInitAndDeInitFunctions(JD->getDefaultResourceTracker(), "A"),
+      Succeeded());
+  auto RT = JD->createResourceTracker();
+  ASSERT_THAT_ERROR(defineFailingInitFunction(RT, "B"), Succeeded());
+
+  EXPECT_THAT_ERROR(J->initialize(*JD), Failed<FailedToMaterialize>());
+  EXPECT_EQ(InitFunctionRuns, 0);
+
+  ASSERT_THAT_ERROR(RT->remove(), Succeeded());
+  EXPECT_THAT_ERROR(J->initialize(*JD), Succeeded());
+  EXPECT_EQ(InitFunctionRuns, 1);
+}
+
+// A weak reference does not hide a function whose unit failed to materialize.
+// The first call fails when it materializes the unit. The second call finds
+// the function in the error state.
+TEST_F(LLJITPlatformTest, InitializeFailsWhileFailedUnitRemains) {
+  ASSERT_THAT_ERROR(
+      defineFailingInitFunction(JD->getDefaultResourceTracker(), "A"),
+      Succeeded());
+
+  EXPECT_THAT_ERROR(J->initialize(*JD), Failed<FailedToMaterialize>());
+  EXPECT_THAT_ERROR(J->initialize(*JD), Failed<FailedToMaterialize>());
 }
 
 } // namespace

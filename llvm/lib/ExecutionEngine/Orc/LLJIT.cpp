@@ -221,9 +221,11 @@ public:
         if ((*KV.first).starts_with(InitFunctionPrefix)) {
           InitSymbols[&JD].add(KV.first,
                                SymbolLookupFlags::WeaklyReferencedSymbol);
-          InitFunctions[&JD].add(KV.first);
+          InitFunctions[&JD].add(KV.first,
+                                 SymbolLookupFlags::WeaklyReferencedSymbol);
         } else if ((*KV.first).starts_with(DeInitFunctionPrefix)) {
-          DeInitFunctions[&JD].add(KV.first);
+          DeInitFunctions[&JD].add(KV.first,
+                                   SymbolLookupFlags::WeaklyReferencedSymbol);
         }
     }
     return Error::success();
@@ -272,13 +274,17 @@ public:
   }
 
   void registerInitFunc(JITDylib &JD, SymbolStringPtr InitName) {
-    getExecutionSession().runSessionLocked(
-        [&]() { InitFunctions[&JD].add(InitName); });
+    getExecutionSession().runSessionLocked([&]() {
+      InitFunctions[&JD].add(InitName,
+                             SymbolLookupFlags::WeaklyReferencedSymbol);
+    });
   }
 
   void registerDeInitFunc(JITDylib &JD, SymbolStringPtr DeInitName) {
-    getExecutionSession().runSessionLocked(
-        [&]() { DeInitFunctions[&JD].add(DeInitName); });
+    getExecutionSession().runSessionLocked([&]() {
+      DeInitFunctions[&JD].add(DeInitName,
+                               SymbolLookupFlags::WeaklyReferencedSymbol);
+    });
   }
 
 private:
@@ -489,6 +495,10 @@ private:
   std::string InitFunctionPrefix;
   std::string DeInitFunctionPrefix;
   DenseMap<JITDylib *, SymbolLookupSet> InitSymbols;
+  // The names of the init and deinit functions to run. A name stays here when
+  // its unit is removed, so the names are weakly referenced and a function
+  // that is gone is skipped. A function whose unit failed to materialize still
+  // fails the lookup.
   DenseMap<JITDylib *, SymbolLookupSet> InitFunctions;
   DenseMap<JITDylib *, SymbolLookupSet> DeInitFunctions;
   ItaniumCXAAtExitSupport AtExitMgr;
