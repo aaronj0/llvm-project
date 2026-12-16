@@ -39,7 +39,8 @@ public:
   std::string OOPExecutorConnect = "";
   /// Indicates whether to use shared memory for communication.
   bool UseSharedMemory = false;
-  /// Representing the slab allocation size for memory management in kb.
+  /// The size in bytes of the slabs that JIT memory is allocated from. Zero
+  /// selects the default size.
   unsigned SlabAllocateSize = 0;
   /// Path to the ORC runtime library.
   std::string OrcRuntimePath = "";

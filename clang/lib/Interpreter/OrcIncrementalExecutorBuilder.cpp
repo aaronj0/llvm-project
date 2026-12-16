@@ -432,6 +432,15 @@ OrcIncrementalExecutorBuilder::createExecutor(llvm::orc::ThreadSafeContext &TSC,
     if (!JB)
       return JB.takeError();
     JITBuilder = std::move(*JB);
+    // Inputs can refer to hidden symbols of earlier inputs with a 32-bit
+    // PC-relative fixup. Allocate them from one slab to keep them in range. An
+    // input that does not fit gets a new slab, which may be out of range.
+    JITBuilder->setColocatingSlabAllocator(
+        SlabAllocateSize ? std::optional<size_t>(SlabAllocateSize)
+                         : std::nullopt,
+        [](const llvm::jitlink::JITLinkDylib *, size_t) {
+          return llvm::Error::success();
+        });
     // TODO: Switch to native TLS once clang-repl can adopt the ORC runtime
     // (which provides __emutls_get_address and supports the full TLS
     // lifecycle). That will also remove the in-process-only constraint below.
