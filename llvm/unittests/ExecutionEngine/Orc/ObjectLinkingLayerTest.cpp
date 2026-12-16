@@ -11,9 +11,12 @@
 #include "llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h"
 #include "llvm/ExecutionEngine/JITLink/x86_64.h"
 #include "llvm/ExecutionEngine/JITSymbol.h"
+#include "llvm/ExecutionEngine/Orc/AbsoluteSymbols.h"
+#include "llvm/ExecutionEngine/Orc/Debugging/ELFDebugObjectPlugin.h"
 #include "llvm/ExecutionEngine/Orc/EPCDynamicLibrarySearchGenerator.h"
 #include "llvm/ExecutionEngine/Orc/Shared/ExecutorAddress.h"
 #include "llvm/ExecutionEngine/Orc/Shared/ExecutorSymbolDef.h"
+#include "llvm/ExecutionEngine/Orc/Shared/OrcRTBridge.h"
 #include "llvm/ExecutionEngine/Orc/Shared/TargetProcessControlTypes.h"
 #include "llvm/ExecutionEngine/Orc/SymbolStringPool.h"
 #include "llvm/Testing/Support/Error.h"
@@ -207,6 +210,34 @@ TEST_F(ObjectLinkingLayerTest, HandleErrorDuringPostAllocationPass) {
   EXPECT_THAT_ERROR(ObjLinkingLayer.add(JD, std::move(G)), Succeeded());
 
   EXPECT_THAT_EXPECTED(ES.lookup(&JD, "_anchor"), Failed());
+}
+
+TEST_F(ObjectLinkingLayerTest, ELFDebugObjectPluginFailedLink) {
+  // A graph that was not created from an object file has no debug object. Check
+  // that the plugin handles a failure to link it.
+  ES.setErrorReporter(consumeError);
+
+  cantFail(ES.getBootstrapJITDylib().define(absoluteSymbols(
+      {{MangleAndInterner(ES)(rt::RegisterJITLoaderGDBAllocActionName),
+        {ExecutorAddr(0x1000), JITSymbolFlags::Exported}}})));
+  Error Err = Error::success();
+  auto Plugin = std::make_unique<ELFDebugObjectPlugin>(
+      ES, /*RequireDebugSections=*/false, Err);
+  ASSERT_THAT_ERROR(std::move(Err), Succeeded());
+  ObjLinkingLayer.addPlugin(std::move(Plugin));
+
+  auto G = std::make_unique<LinkGraph>(
+      "foo", ES.getSymbolStringPool(), Triple("x86_64-unknown-linux-gnu"), 8,
+      SubtargetFeatures(), x86_64::getEdgeKindName);
+  auto &Sec = G->createSection(".data", MemProt::Read | MemProt::Write);
+  auto &B =
+      G->createContentBlock(Sec, BlockContent, ExecutorAddr(0x1000), 8, 0);
+  G->addDefinedSymbol(B, 0, "X", 8, Linkage::Strong, Scope::Default, false,
+                      true);
+  B.addEdge(x86_64::Pointer64, 0, G->addExternalSymbol("Missing", 0, false), 0);
+
+  EXPECT_THAT_ERROR(ObjLinkingLayer.add(JD, std::move(G)), Succeeded());
+  EXPECT_THAT_EXPECTED(ES.lookup(&JD, "X"), Failed());
 }
 
 TEST_F(ObjectLinkingLayerTest, AddAndRemovePlugins) {
