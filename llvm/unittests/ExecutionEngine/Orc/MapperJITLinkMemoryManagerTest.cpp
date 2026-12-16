@@ -13,6 +13,7 @@
 #include "llvm/ExecutionEngine/Orc/MemoryMapper.h"
 #include "llvm/Testing/Support/Error.h"
 
+#include <limits>
 #include <new>
 
 using namespace llvm;
@@ -31,6 +32,9 @@ public:
 
   void reserve(size_t NumBytes, OnReservedFunction OnReserved) override {
     ++ReserveCount;
+    if (NumBytes > MaxReservation)
+      return OnReserved(
+          make_error<StringError>("out of memory", inconvertibleErrorCode()));
     return Mapper->reserve(NumBytes, std::move(OnReserved));
   }
 
@@ -57,6 +61,7 @@ public:
   }
 
   int ReserveCount = 0, InitCount = 0, DeinitCount = 0, ReleaseCount = 0;
+  size_t MaxReservation = std::numeric_limits<size_t>::max();
 
 private:
   std::unique_ptr<MemoryMapper> Mapper;
@@ -401,6 +406,40 @@ TEST(MapperJITLinkMemoryManagerTest, SingleSlab) {
     EXPECT_THAT_ERROR(MemMgr.deallocate(std::move(*FA1)), Succeeded());
     EXPECT_THAT_ERROR(MemMgr.deallocate(std::move(*FA2)), Succeeded());
   }
+}
+
+// When a slab cannot be reserved, the memory manager reserves just the
+// requested size, unless the policy restricts the JITDylib to a single slab.
+TEST(MapperJITLinkMemoryManagerTest, SlabReservationFailure) {
+  auto SSP = std::make_shared<SymbolStringPool>();
+  auto Mapper = std::make_unique<CounterMapper>(
+      cantFail(InProcessMemoryMapper::Create()));
+  auto *Counter = Mapper.get();
+  Counter->MaxReservation = 1024 * 1024;
+  MapperJITLinkMemoryManager MemMgr(16 * 1024 * 1024, std::move(Mapper));
+
+  auto Alloc = [&]() {
+    return jitlink::SimpleSegmentAlloc::Create(
+        MemMgr, SSP, Triple("x86_64-apple-darwin"), nullptr,
+        {{MemProt::Read, {4096, Align(1)}}});
+  };
+
+  MemMgr.denySlabGrowth();
+  EXPECT_THAT_EXPECTED(Alloc(), FailedWithMessage("out of memory"));
+  EXPECT_EQ(Counter->ReserveCount, 1);
+
+  MemMgr.allowSlabGrowth();
+  std::vector<jitlink::JITLinkMemoryManager::FinalizedAlloc> FAs;
+  for (int I = 0; I != 2; ++I) {
+    auto SSA = Alloc();
+    ASSERT_THAT_EXPECTED(SSA, Succeeded());
+    auto FA = SSA->finalize();
+    ASSERT_THAT_EXPECTED(FA, Succeeded());
+    FAs.push_back(std::move(*FA));
+  }
+  EXPECT_EQ(Counter->ReserveCount, 5);
+
+  EXPECT_THAT_ERROR(MemMgr.deallocate(std::move(FAs)), Succeeded());
 }
 
 // createColocatingInProcessMemoryManager() builds a working per-JITDylib-

@@ -212,19 +212,34 @@ void MapperJITLinkMemoryManager::allocate(const JITLinkDylib *JD, LinkGraph &G,
       if (auto Err = OnSlabGrow(JD, TotalAllocation))
         return CompleteAllocation(std::move(Err));
     }
-    Mapper->reserve(TotalAllocation,
-                    [this, PoolKey, IsFirstReservation,
-                     CompleteAllocation = std::move(CompleteAllocation)](
-                        Expected<ExecutorAddrRange> Result) mutable {
-                      // If this was the pool's first reservation attempt and it
-                      // failed, undo the Reserved flag so a later attempt is
-                      // treated as the first one again, rather than
-                      // incorrectly triggering the growth policy for a pool
-                      // that never got a slab.
-                      if (!Result && IsFirstReservation)
-                        Pools[PoolKey].Reserved = false;
-                      CompleteAllocation(std::move(Result));
-                    });
+    auto OnReserved = [this, PoolKey, IsFirstReservation,
+                       CompleteAllocation = std::move(CompleteAllocation)](
+                          Expected<ExecutorAddrRange> Result) mutable {
+      // If this was the pool's first reservation attempt and it failed, undo
+      // the Reserved flag so a later attempt is treated as the first one again,
+      // rather than incorrectly triggering the growth policy for a pool that
+      // never got a slab.
+      if (!Result && IsFirstReservation)
+        Pools[PoolKey].Reserved = false;
+      CompleteAllocation(std::move(Result));
+    };
+    Mapper->reserve(
+        TotalAllocation, [this, JD, TotalSize, TotalAllocation,
+                          OnReserved = std::move(OnReserved)](
+                             Expected<ExecutorAddrRange> Result) mutable {
+          // There may be no room for a whole slab, for example under an address
+          // space limit. Reserve only what this graph needs if the policy
+          // allows the pool to have more than one reservation.
+          if (!Result && TotalSize < TotalAllocation) {
+            if (auto Err = OnSlabGrow(JD, TotalSize)) {
+              consumeError(std::move(Err));
+            } else {
+              consumeError(Result.takeError());
+              return Mapper->reserve(TotalSize, std::move(OnReserved));
+            }
+          }
+          OnReserved(std::move(Result));
+        });
   } else {
     CompleteAllocation(SelectedRange);
   }
