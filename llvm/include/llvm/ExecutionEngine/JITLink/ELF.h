@@ -18,6 +18,14 @@
 namespace llvm {
 namespace jitlink {
 
+/// Name of the section that createLinkGraphFromELFObject adds for the original
+/// object file.
+///
+/// Its only block refers to the object buffer. The section has NoAlloc lifetime
+/// and no symbols, so it is pruned unless a pre-prune pass keeps it.
+inline constexpr StringLiteral
+    ELFOriginalObjectSectionName(".jitlink.original_object_content");
+
 /// Create a LinkGraph from an ELF relocatable object.
 ///
 /// Note: The graph does not take ownership of the underlying buffer, nor copy

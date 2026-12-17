@@ -13,6 +13,7 @@
 #ifndef LIB_EXECUTIONENGINE_JITLINK_ELFLINKGRAPHBUILDER_H
 #define LIB_EXECUTIONENGINE_JITLINK_ELFLINKGRAPHBUILDER_H
 
+#include "llvm/ExecutionEngine/JITLink/ELF.h"
 #include "llvm/ExecutionEngine/JITLink/JITLink.h"
 #include "llvm/Object/ELF.h"
 #include "llvm/Support/Debug.h"
@@ -121,6 +122,7 @@ protected:
   Error prepare();
   Error graphifySections();
   Error graphifySymbols();
+  void addOriginalObjectSection();
 
   /// Override in derived classes to suppress certain sections in the link
   /// graph.
@@ -217,6 +219,8 @@ Expected<std::unique_ptr<LinkGraph>> ELFLinkGraphBuilder<ELFT>::buildGraph() {
 
   if (auto Err = addRelocations())
     return std::move(Err);
+
+  addOriginalObjectSection();
 
   return std::move(G);
 }
@@ -408,6 +412,20 @@ template <typename ELFT> Error ELFLinkGraphBuilder<ELFT>::graphifySections() {
   }
 
   return Error::success();
+}
+
+template <typename ELFT>
+void ELFLinkGraphBuilder<ELFT>::addOriginalObjectSection() {
+  if (G->findSectionByName(ELFOriginalObjectSectionName))
+    return;
+
+  auto &Sec =
+      G->createSection(ELFOriginalObjectSectionName, orc::MemProt::Read);
+  Sec.setMemLifetime(orc::MemLifetime::NoAlloc);
+  G->createContentBlock(
+      Sec,
+      ArrayRef(reinterpret_cast<const char *>(Obj.base()), Obj.getBufSize()),
+      orc::ExecutorAddr(), G->getPointerSize(), 0);
 }
 
 template <typename ELFT> Error ELFLinkGraphBuilder<ELFT>::graphifySymbols() {
