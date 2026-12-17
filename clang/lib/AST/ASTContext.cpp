@@ -13661,6 +13661,14 @@ static GVALinkage adjustGVALinkageForAttributes(const ASTContext &Context,
     // units.
     if (Context.shouldExternalize(D))
       return GVA_StrongExternal;
+  } else if (Context.getLangOpts().CUDA &&
+             Context.getLangOpts().IncrementalExtensions) {
+    // Each partial translation unit has its own device binary, and a kernel is
+    // registered with the binary of the unit that emits its stub. Emit the stub
+    // where the device side emits the kernel (above), not on first use.
+    if (D->hasAttr<CUDAGlobalAttr>() &&
+        (L == GVA_DiscardableODR || L == GVA_Internal))
+      return GVA_StrongODR;
   }
   return L;
 }

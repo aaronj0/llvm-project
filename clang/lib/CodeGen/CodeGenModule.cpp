@@ -5941,7 +5941,14 @@ llvm::Constant *CodeGenModule::GetOrCreateLLVMFunction(
     F->addFnAttrs(B);
   }
 
-  if (!DontDefer) {
+  // In incremental mode the unit that defines or instantiates a kernel emits its
+  // stub. Another definition here would register the kernel a second time, with
+  // a device binary that does not contain it.
+  bool IsStubOfEarlierUnit =
+      getLangOpts().CUDA && !getLangOpts().CUDAIsDevice &&
+      getLangOpts().IncrementalExtensions && D && D->hasAttr<CUDAGlobalAttr>();
+
+  if (!DontDefer && !IsStubOfEarlierUnit) {
     // All MSVC dtors other than the base dtor are linkonce_odr and delegate to
     // each other bottoming out with the base dtor.  Therefore we emit non-base
     // dtors on usage, even if there is no dtor definition in the TU.
