@@ -30,6 +30,9 @@ public:
   ELFLinkGraphBuilderBase(std::unique_ptr<LinkGraph> G) : G(std::move(G)) {}
   virtual ~ELFLinkGraphBuilderBase();
 
+  /// Name of the section that refers to the original object file.
+  static StringRef OriginalObjectSectionName;
+
 protected:
   static bool isDwarfSection(StringRef SectionName) {
     return llvm::is_contained(DwarfSectionNames, SectionName);
@@ -121,6 +124,7 @@ protected:
   Error prepare();
   Error graphifySections();
   Error graphifySymbols();
+  Error addOriginalObjectSection();
 
   /// Override in derived classes to suppress certain sections in the link
   /// graph.
@@ -216,6 +220,9 @@ Expected<std::unique_ptr<LinkGraph>> ELFLinkGraphBuilder<ELFT>::buildGraph() {
     return std::move(Err);
 
   if (auto Err = addRelocations())
+    return std::move(Err);
+
+  if (auto Err = addOriginalObjectSection())
     return std::move(Err);
 
   return std::move(G);
@@ -406,6 +413,26 @@ template <typename ELFT> Error ELFLinkGraphBuilder<ELFT>::graphifySections() {
 
     setGraphBlock(SecIndex, B);
   }
+
+  return Error::success();
+}
+
+template <typename ELFT>
+Error ELFLinkGraphBuilder<ELFT>::addOriginalObjectSection() {
+  LLVM_DEBUG(dbgs() << "  Adding original object section...\n");
+
+  // The object must not have a section with this name. A pass could not tell
+  // the content of that section from the original object.
+  if (G->findSectionByName(OriginalObjectSectionName))
+    return make_error<JITLinkError>("In " + G->getName() + ", section name " +
+                                    OriginalObjectSectionName + " is reserved");
+
+  auto &Sec = G->createSection(OriginalObjectSectionName, orc::MemProt::Read);
+  Sec.setMemLifetime(orc::MemLifetime::NoAlloc);
+  G->createContentBlock(
+      Sec,
+      ArrayRef(reinterpret_cast<const char *>(Obj.base()), Obj.getBufSize()),
+      orc::ExecutorAddr(), G->getPointerSize(), 0);
 
   return Error::success();
 }

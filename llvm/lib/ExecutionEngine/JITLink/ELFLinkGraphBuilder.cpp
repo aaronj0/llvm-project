@@ -12,6 +12,8 @@
 
 #include "ELFLinkGraphBuilder.h"
 
+#include "llvm/ExecutionEngine/JITLink/ELF.h"
+
 #define DEBUG_TYPE "jitlink"
 
 static const char *DWSecNames[] = {
@@ -25,9 +27,20 @@ namespace llvm {
 namespace jitlink {
 
 StringRef ELFLinkGraphBuilderBase::CommonSectionName(".common");
+StringRef ELFLinkGraphBuilderBase::OriginalObjectSectionName(
+    ".jitlink.original_object_content");
 ArrayRef<const char *> ELFLinkGraphBuilderBase::DwarfSectionNames = DWSecNames;
 
 ELFLinkGraphBuilderBase::~ELFLinkGraphBuilderBase() = default;
+
+Section *getELFOriginalObjectSection(LinkGraph &G) {
+  if (auto *S = G.findSectionByName(
+          ELFLinkGraphBuilderBase::OriginalObjectSectionName))
+    if (!S->empty())
+      return S;
+
+  return nullptr;
+}
 
 } // end namespace jitlink
 } // end namespace llvm

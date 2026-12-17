@@ -34,6 +34,17 @@ createLinkGraphFromELFObject(MemoryBufferRef ObjectBuffer,
 LLVM_ABI void link_ELF(std::unique_ptr<LinkGraph> G,
                        std::unique_ptr<JITLinkContext> Ctx);
 
+/// Returns a pointer to the section that createLinkGraphFromELFObject adds for
+/// the original object file if the graph contains a non-empty one, otherwise
+/// returns null.
+///
+/// The section has one block, whose content is the object buffer. It has
+/// NoAlloc lifetime and no symbols. No memory is allocated for it, and the
+/// block is removed when the graph is pruned, like the blocks of other
+/// sections that are not loaded (.symtab, .strtab). A pass that needs the
+/// original object has to run before the graph is pruned.
+LLVM_ABI Section *getELFOriginalObjectSection(LinkGraph &G);
+
 } // end namespace jitlink
 } // end namespace llvm
 
