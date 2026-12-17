@@ -22,9 +22,11 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Linker/Linker.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 
 namespace clang {
 
@@ -111,18 +113,72 @@ IncrementalCUDADeviceParser::IncrementalCUDADeviceParser(
   }
 }
 
+// A copy of a mutable variable would split its state between the device
+// modules. This includes llvm.compiler.used, which the linker would always
+// import along with the variables it lists.
+static bool isMutableVariable(const llvm::GlobalValue &GV) {
+  const auto *Var = llvm::dyn_cast<llvm::GlobalVariable>(&GV);
+  return Var && !Var->isConstant();
+}
+
+// Whether M uses a declaration that Defs has a definition to link for.
+static bool needsDefinitionFrom(const llvm::Module &M,
+                                const llvm::Module &Defs) {
+  return llvm::any_of(M.global_values(), [&](const llvm::GlobalValue &GV) {
+    if (!GV.isDeclaration() || GV.use_empty())
+      return false;
+    const llvm::GlobalValue *Def = Defs.getNamedValue(GV.getName());
+    return Def && !Def->isDeclarationForLinker() && !Def->hasLocalLinkage() &&
+           !isMutableVariable(*Def);
+  });
+}
+
+llvm::Error
+IncrementalCUDADeviceParser::LinkEarlierDeviceCode(llvm::Module &M) {
+  // The CUDA driver loads the PTX of each PTU as a module of its own and does
+  // not link them. A linked definition can refer to code of another PTU, so
+  // repeat until nothing is missing.
+  bool Linked;
+  do {
+    Linked = false;
+    for (const PartialTranslationUnit &PTU : llvm::reverse(PTUs)) {
+      // PTUs holds the host modules as well.
+      if (!PTU.TheModule ||
+          PTU.TheModule->getTargetTriple() != M.getTargetTriple() ||
+          !needsDefinitionFrom(M, *PTU.TheModule))
+        continue;
+      llvm::ValueToValueMapTy VMap;
+      std::unique_ptr<llvm::Module> Defs = llvm::CloneModule(
+          *PTU.TheModule, VMap,
+          [](const llvm::GlobalValue *GV) { return !isMutableVariable(*GV); });
+      if (llvm::Linker::linkModules(M, std::move(Defs),
+                                    llvm::Linker::LinkOnlyNeeded))
+        return llvm::make_error<llvm::StringError>(
+            "Failed to link the device code of an earlier input.",
+            llvm::inconvertibleErrorCode());
+      Linked = true;
+    }
+  } while (Linked);
+  return llvm::Error::success();
+}
+
 llvm::Expected<llvm::StringRef> IncrementalCUDADeviceParser::GeneratePTX() {
   auto &PTU = PTUs.back();
   std::string Error;
 
-  const llvm::Target *Target = llvm::TargetRegistry::lookupTarget(
-      PTU.TheModule->getTargetTriple(), Error);
+  // Later PTUs link from this module, so leave it as CodeGen emitted it.
+  std::unique_ptr<llvm::Module> M = llvm::CloneModule(*PTU.TheModule);
+  if (llvm::Error Err = LinkEarlierDeviceCode(*M))
+    return std::move(Err);
+
+  const llvm::Target *Target =
+      llvm::TargetRegistry::lookupTarget(M->getTargetTriple(), Error);
   if (!Target)
     return llvm::make_error<llvm::StringError>(std::move(Error),
                                                std::error_code());
   llvm::TargetOptions TO = llvm::TargetOptions();
   std::unique_ptr<llvm::TargetMachine> TM(Target->createTargetMachine(
-      PTU.TheModule->getTargetTriple(), TargetOpts.CPU,
+      M->getTargetTriple(), TargetOpts.CPU,
       llvm::join(TargetOpts.Features, ","), TO, llvm::Reloc::Model::PIC_));
 
   PTXCode.clear();
@@ -136,7 +192,7 @@ llvm::Expected<llvm::StringRef> IncrementalCUDADeviceParser::GeneratePTX() {
         llvm::inconvertibleErrorCode());
   }
 
-  PM.run(*PTU.TheModule);
+  PM.run(*M);
 
   PTXCode += '\0';
   while (PTXCode.size() % 8)

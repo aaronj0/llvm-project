@@ -253,6 +253,56 @@ TEST_F(DeviceOffloadTest, BuiltinBitcodeLinkedIntoEveryModule) {
   }
 }
 
+TEST_F(DeviceOffloadTest, DeviceCodeOfEarlierInputsIsLinked) {
+  IncrementalCompilerBuilder CB;
+  CB.SetCompilerArgs({"-nocudainc", "-nocudalib"});
+  auto DeviceCI = CB.CreateDevice(OffloadType::CUDA);
+  ASSERT_THAT_EXPECTED(DeviceCI, llvm::Succeeded());
+  auto HostCI = CB.CreateHost(OffloadType::CUDA);
+  ASSERT_THAT_EXPECTED(HostCI, llvm::Succeeded());
+  auto Interp = Interpreter::createWithDevice(
+      std::move(*HostCI), std::move(*DeviceCI), OffloadType::CUDA);
+  ASSERT_THAT_EXPECTED(Interp, llvm::Succeeded());
+
+  auto GetPTX = [&](const char *Code) -> std::string {
+    llvm::cantFail((*Interp)->Parse(Code));
+    const CompilerInstance *CI = (*Interp)->getCompilerInstance();
+    auto Buf = CI->getVirtualFileSystem().getBufferForFile(
+        CI->getCodeGenOpts().OffloadBinaryToEmbedFile, /*FileSize=*/-1,
+        /*RequiresNullTerminator=*/false);
+    return Buf ? (*Buf)->getBuffer().str() : "";
+  };
+
+  GetPTX("__attribute__((device)) int later(int x);"
+         "__attribute__((device)) int first(int x) { return later(x); }"
+         "__attribute__((device)) int unused(int x) { return x; }"
+         "__attribute__((device)) int state = 1;"
+         "__attribute__((device)) int next() { return ++state; }"
+         "__attribute__((device, used)) int kept = 1;");
+  GetPTX("__attribute__((device)) int later(int x) { return x + 1; }");
+
+  // first() is defined before the function that it calls.
+  std::string PTX =
+      GetPTX("__attribute__((device)) int g(int x) { return first(x); }");
+  EXPECT_EQ(PTX.find(".extern"), std::string::npos) << PTX;
+  EXPECT_NE(PTX.find("_Z5firsti"), std::string::npos) << PTX;
+  EXPECT_NE(PTX.find("_Z5lateri"), std::string::npos) << PTX;
+  EXPECT_EQ(PTX.find("_Z6unusedi"), std::string::npos) << PTX;
+  EXPECT_EQ(PTX.find("kept"), std::string::npos) << PTX;
+
+  // Nothing but the vtable refers to the virtual function.
+  GetPTX("struct B { __attribute__((device)) virtual int get(); };"
+         "__attribute__((device)) int B::get() { return 1; }");
+  PTX = GetPTX("__attribute__((device)) int v(B *volatile p) {"
+               "  B b; p = &b; return p->get(); }");
+  EXPECT_NE(PTX.find("_ZN1B3getEv"), std::string::npos) << PTX;
+
+  // The module must not get a copy of the variable.
+  PTX = GetPTX("__attribute__((device)) int h() { return next(); }");
+  EXPECT_NE(PTX.find(".extern .global .align 4 .u32 state"), std::string::npos)
+      << PTX;
+}
+
 TEST_F(DeviceOffloadTest, DeviceBinaryRegisteredBeforeInitializers) {
   IncrementalCompilerBuilder CB;
   CB.SetCompilerArgs({"-nocudainc", "-nocudalib"});

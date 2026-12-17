@@ -18,6 +18,10 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/VirtualFileSystem.h"
 
+namespace llvm {
+class Module;
+} // namespace llvm
+
 namespace clang {
 struct PartialTranslationUnit;
 class CompilerInstance;
@@ -64,6 +68,9 @@ public:
 };
 
 class IncrementalCUDADeviceParser : public IncrementalDeviceParser {
+  // Link the definitions that M refers to from the device code of earlier PTUs.
+  llvm::Error LinkEarlierDeviceCode(llvm::Module &M);
+
   // Generate PTX for the last PTU.
   llvm::Expected<llvm::StringRef> GeneratePTX();
 

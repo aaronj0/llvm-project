@@ -1,5 +1,6 @@
 set(LLVM_LINK_COMPONENTS
    core
+   Linker
    native
    MC
    Option
