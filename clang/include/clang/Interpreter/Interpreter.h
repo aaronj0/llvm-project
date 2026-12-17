@@ -102,6 +102,12 @@ private:
   std::vector<std::function<DriverCompilationFn>> CompilationCBs;
 };
 
+/// Compute the CodeGenOptions that the arguments of \p C give with each -O
+/// flag in place of their own. Call it from a driver compilation callback and
+/// pass the result to \c Interpreter::setOptLevelCodeGenOpts.
+llvm::Expected<std::vector<CodeGenOptions>>
+getOptLevelCodeGenOpts(const driver::Compilation &C);
+
 class IncrementalAction;
 class InProcessPrintingASTConsumer;
 
@@ -135,8 +141,8 @@ class Interpreter {
   /// Compiler instance performing the incremental compilation.
   std::unique_ptr<CompilerInstance> CI;
 
-  /// CI's startup CodeGenOptions, to tell explicit options from -O defaults.
-  std::unique_ptr<const CodeGenOptions> InitialCodeGenOpts;
+  /// The CodeGenOptions of each -O flag, empty if the client did not set them.
+  std::vector<CodeGenOptions> OptLevelCodeGenOpts;
 
   /// An optional compiler instance for CUDA offloading
   std::unique_ptr<CompilerInstance> DeviceCI;
@@ -177,9 +183,12 @@ public:
 
   /// Set the optimization level and size used to emit subsequently parsed
   /// input. \p OptSize mirrors \c CodeGenOptions::OptimizeSize (1 for -Os,
-  /// 2 for -Oz). Options not set explicitly at startup take the defaults of
-  /// the new -O flag. Fails if no -O flag matches \p OptLevel and \p OptSize.
+  /// 2 for -Oz). Fails if no -O flag matches \p OptLevel and \p OptSize.
   llvm::Error setOptLevel(unsigned OptLevel, unsigned OptSize = 0);
+
+  /// Let \c setOptLevel change every option that the -O flag decides, not only
+  /// the level, the size and the inlining mode.
+  void setOptLevelCodeGenOpts(std::vector<CodeGenOptions> Opts);
 
   /// Undo N previous incremental inputs.
   llvm::Error Undo(unsigned N = 1);

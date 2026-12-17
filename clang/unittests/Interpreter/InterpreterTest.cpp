@@ -53,10 +53,16 @@ createInterpreter(const Args &ExtraArgs = {},
   llvm::append_range(ClangArgs, ExtraArgs);
   auto CB = clang::IncrementalCompilerBuilder();
   CB.SetCompilerArgs(ClangArgs);
+  std::vector<CodeGenOptions> OptLevelOpts;
+  CB.SetDriverCompilationCallback([&](const driver::Compilation &C) {
+    return getOptLevelCodeGenOpts(C).moveInto(OptLevelOpts);
+  });
   auto CI = cantFail(CB.CreateCpp());
   if (Client)
     CI->getDiagnostics().setClient(Client, /*ShouldOwnClient=*/false);
-  return cantFail(clang::Interpreter::create(std::move(CI)));
+  auto Interp = cantFail(clang::Interpreter::create(std::move(CI)));
+  Interp->setOptLevelCodeGenOpts(std::move(OptLevelOpts));
+  return Interp;
 }
 
 static size_t DeclsSize(TranslationUnitDecl *PTUDecl) {
@@ -674,6 +680,26 @@ TEST_F(InterpreterTest, SetOptLevelMatchesOptFlag) {
 
   // No -O flag sets level 3 with size 1.
   EXPECT_THAT_ERROR(Interp->setOptLevel(3, 1), llvm::Failed());
+}
+
+TEST_F(InterpreterTest, SetOptLevelKeepsOptionEqualToO0Default) {
+  // -O0 disables inlining as well, so the startup options alone do not tell
+  // that the flag was given.
+  std::unique_ptr<Interpreter> Interp =
+      createInterpreter({"-O0", "-fno-inline-functions"});
+  cantFail(Interp->setOptLevel(2));
+  const CodeGenOptions &CGO = Interp->getCompilerInstance()->getCodeGenOpts();
+  EXPECT_EQ(CGO.getInlining(), CodeGenOptions::OnlyAlwaysInlining);
+  EXPECT_TRUE(CGO.UnrollLoops);
+}
+
+TEST_F(InterpreterTest, SetOptLevelWithoutDriverCallback) {
+  IncrementalCompilerBuilder CB;
+  auto Interp = cantFail(Interpreter::create(cantFail(CB.CreateCpp())));
+  cantFail(Interp->setOptLevel(2));
+  const CodeGenOptions &CGO = Interp->getCompilerInstance()->getCodeGenOpts();
+  EXPECT_EQ(CGO.OptimizationLevel, 2u);
+  EXPECT_EQ(CGO.getInlining(), CodeGenOptions::NormalInlining);
 }
 
 TEST_F(InterpreterTest, TranslationUnit_CanonicalDecl) {

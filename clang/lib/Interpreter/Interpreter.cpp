@@ -26,11 +26,12 @@
 #include "clang/Basic/TargetInfo.h"
 #include "clang/CodeGen/CodeGenAction.h"
 #include "clang/CodeGen/ObjectFilePCHContainerWriter.h"
+#include "clang/Driver/CommonArgs.h"
 #include "clang/Driver/Compilation.h"
-#include "clang/Driver/CreateInvocationFromArgs.h"
 #include "clang/Driver/Driver.h"
 #include "clang/Driver/Job.h"
 #include "clang/Driver/Tool.h"
+#include "clang/Driver/ToolChain.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/FrontendAction.h"
 #include "clang/Frontend/FrontendOptions.h"
@@ -73,11 +74,10 @@ namespace {
 /// Retrieves the clang CC1 specific flags out of the compilation's jobs.
 /// \returns NULL on error.
 static llvm::Expected<const llvm::opt::ArgStringList *>
-GetCC1Arguments(DiagnosticsEngine *Diagnostics,
-                driver::Compilation *Compilation) {
+GetCC1Arguments(const driver::Compilation &Compilation) {
   // We expect to get back exactly one Command job, if we didn't something
   // failed. Extract that job from the Compilation.
-  const driver::JobList &Jobs = Compilation->getJobs();
+  const driver::JobList &Jobs = Compilation.getJobs();
   if (!Jobs.size())
     return llvm::createStringError(llvm::errc::not_supported,
                                    "Driver initialization failed. "
@@ -375,7 +375,7 @@ IncrementalCompilerBuilder::create(std::string TT,
   if (Compilation->getArgs().hasArg(options::OPT_v))
     Compilation->getJobs().Print(llvm::errs(), "\n", /*Quote=*/false);
 
-  auto ErrOrCC1Args = GetCC1Arguments(&Diags, Compilation.get());
+  auto ErrOrCC1Args = GetCC1Arguments(*Compilation);
   if (auto Err = ErrOrCC1Args.takeError())
     return std::move(Err);
 
@@ -459,8 +459,6 @@ Interpreter::Interpreter(std::unique_ptr<CompilerInstance> Instance,
                          std::unique_ptr<clang::ASTConsumer> Consumer)
     : IncrExecutorBuilder(std::move(IEB)) {
   CI = std::move(Instance);
-  InitialCodeGenOpts =
-      std::make_unique<const CodeGenOptions>(CI->getCodeGenOpts());
   llvm::ErrorAsOutParameter EAO(&ErrOut);
   auto LLVMCtx = std::make_unique<llvm::LLVMContext>();
   TSCtx = std::make_unique<llvm::orc::ThreadSafeContext>(std::move(LLVMCtx));
@@ -664,39 +662,82 @@ llvm::Expected<IncrementalExecutor &> Interpreter::getExecutionEngine() {
   return *IncrExecutor.get();
 }
 
-// Obtain the CodeGenOptions generated for a fresh compilation on the
-// CompilerInstance target with the -O flag for Level and Size.
-static llvm::Expected<CodeGenOptions>
-optFlagCodeGenOpts(const CompilerInstance &CI, unsigned Level, unsigned Size) {
-  std::string Flag =
-      Size == 0 ? "-O" + llvm::utostr(Level) : (Size == 1 ? "-Os" : "-Oz");
-  std::string Target = "--target=" + CI.getTargetOpts().Triple;
-  std::unique_ptr<CompilerInvocation> Invocation = createInvocation(
-      {"clang", "-xc++", Flag.c_str(), Target.c_str(), "<<< inputs >>>"});
-  if (!Invocation || Invocation->getCodeGenOpts().OptimizationLevel != Level ||
-      Invocation->getCodeGenOpts().OptimizeSize != Size)
-    return llvm::createStringError(
-        "no -O flag sets optimization level %u with size %u", Level, Size);
-  return Invocation->getCodeGenOpts();
+llvm::Expected<std::vector<CodeGenOptions>>
+getOptLevelCodeGenOpts(const driver::Compilation &C) {
+  auto CC1Args = GetCC1Arguments(C);
+  if (!CC1Args)
+    return CC1Args.takeError();
+
+  const llvm::Triple &Triple = C.getDefaultToolChain().getTriple();
+  const llvm::opt::OptTable &Table = getDriverOptTable();
+  std::vector<CodeGenOptions> Result;
+  for (const char *Level : {"0", "1", "2", "3", "s", "z"}) {
+    // The last -O flag wins, in the driver and in cc1.
+    llvm::opt::DerivedArgList Args(C.getInputArgs());
+    for (llvm::opt::Arg *A : C.getArgs())
+      Args.append(A);
+    if (StringRef(Level) == "0")
+      Args.AddFlagArg(nullptr, Table.getOption(options::OPT_O0));
+    else
+      Args.AddJoinedArg(nullptr, Table.getOption(options::OPT_O), Level);
+    llvm::opt::ArgStringList LevelCC1Args(**CC1Args);
+    LevelCC1Args.push_back(Args.MakeArgString(Twine("-O") + Level));
+
+    DiagnosticOptions DiagOpts;
+    DiagnosticsEngine Diags(DiagnosticIDs::create(), DiagOpts,
+                            new IgnoringDiagConsumer);
+    CompilerInvocation Invocation;
+    if (!CompilerInvocation::CreateFromArgs(Invocation, LevelCC1Args, Diags))
+      return llvm::createStringError("cannot parse the arguments with -O%s",
+                                     Level);
+
+    // The driver decides these from the -O flag and passes them to cc1.
+    CodeGenOptions &Opts = Invocation.getCodeGenOpts();
+    Opts.VectorizeLoop =
+        Args.hasFlag(options::OPT_fvectorize, options::OPT_fno_vectorize,
+                     driver::tools::shouldEnableVectorizerAtOLevel(
+                         Args, /*isSlpVec=*/false));
+    Opts.VectorizeSLP = Args.hasFlag(
+        options::OPT_fslp_vectorize, options::OPT_fno_slp_vectorize,
+        driver::tools::shouldEnableVectorizerAtOLevel(Args, /*isSlpVec=*/true));
+    Opts.setFramePointer(getFramePointerKind(Args, Triple));
+    Result.push_back(std::move(Opts));
+  }
+  return Result;
+}
+
+void Interpreter::setOptLevelCodeGenOpts(std::vector<CodeGenOptions> Opts) {
+  OptLevelCodeGenOpts = std::move(Opts);
 }
 
 llvm::Error Interpreter::setOptLevel(unsigned OptLevel, unsigned OptSize) {
-  const CodeGenOptions &Initial = *InitialCodeGenOpts;
-  auto To = optFlagCodeGenOpts(*CI, OptLevel, OptSize);
-  if (!To)
-    return To.takeError();
-  auto From =
-      optFlagCodeGenOpts(*CI, Initial.OptimizationLevel, Initial.OptimizeSize);
-  if (!From)
-    return From.takeError();
-  // An option that started at the default of the startup flag follows the
-  // level. One the startup arguments set keeps its value.
   CodeGenOptions &CGO = CI->getCodeGenOpts();
+  if (OptLevelCodeGenOpts.empty()) {
+    CGO.OptimizationLevel = OptLevel;
+    CGO.OptimizeSize = OptSize;
+    CGO.setInlining(OptLevel ? CodeGenOptions::NormalInlining
+                             : CodeGenOptions::OnlyAlwaysInlining);
+    return llvm::Error::success();
+  }
+
+  auto Find = [&](unsigned Level, unsigned Size) {
+    return llvm::find_if(OptLevelCodeGenOpts, [=](const CodeGenOptions &O) {
+      return O.OptimizationLevel == Level && O.OptimizeSize == Size;
+    });
+  };
+  auto From = Find(CGO.OptimizationLevel, CGO.OptimizeSize);
+  auto To = Find(OptLevel, OptSize);
+  if (From == OptLevelCodeGenOpts.end() || To == OptLevelCodeGenOpts.end())
+    return llvm::createStringError(
+        "no -O flag sets optimization level %u with size %u", OptLevel,
+        OptSize);
+
+  // Only the options that differ between the two flags follow the level.
 #define CODEGENOPT(Name, Bits, Default, Compatibility)                         \
-  if (Initial.Name == From->Name)                                              \
+  if (From->Name != To->Name)                                                  \
     CGO.Name = To->Name;
 #define ENUM_CODEGENOPT(Name, Type, Bits, Default, Compatibility)              \
-  if (Initial.get##Name() == From->get##Name())                                \
+  if (From->get##Name() != To->get##Name())                                    \
     CGO.set##Name(To->get##Name());
 #include "clang/Basic/CodeGenOptions.def"
   return llvm::Error::success();

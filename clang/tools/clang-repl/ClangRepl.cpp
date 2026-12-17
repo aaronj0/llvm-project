@@ -327,6 +327,14 @@ int main(int argc, const char **argv) {
     DeviceCI = ExitOnErr(CB.CreateDevice(OffloadKind));
   }
 
+  // Let '#pragma clang repl optimize' use the options that the driver picks for
+  // each -O flag.
+  std::vector<clang::CodeGenOptions> OptLevelOpts;
+  CB.SetDriverCompilationCallback(
+      [&OptLevelOpts](const clang::driver::Compilation &C) -> llvm::Error {
+        return clang::getOptLevelCodeGenOpts(C).moveInto(OptLevelOpts);
+      });
+
   // FIXME: Investigate if we could use runToolOnCodeWithArgs from tooling. It
   // can replace the boilerplate code for creation of the compiler instance.
   std::unique_ptr<clang::CompilerInstance> CI;
@@ -363,6 +371,7 @@ int main(int argc, const char **argv) {
     Interp =
         ExitOnErr(clang::Interpreter::create(std::move(CI), std::move(IEB)));
   }
+  Interp->setOptLevelCodeGenOpts(std::move(OptLevelOpts));
 
   bool HasError = false;
 
