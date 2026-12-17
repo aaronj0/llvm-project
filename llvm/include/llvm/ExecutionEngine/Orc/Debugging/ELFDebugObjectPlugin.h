@@ -19,22 +19,14 @@
 #include "llvm/ExecutionEngine/Orc/Shared/ExecutorAddress.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Error.h"
-#include "llvm/Support/Memory.h"
-#include "llvm/Support/MemoryBufferRef.h"
-#include "llvm/TargetParser/Triple.h"
-
-#include <map>
-#include <memory>
-#include <mutex>
 
 namespace llvm {
 namespace orc {
 
-class DebugObject;
-
 /// Debugger support for ELF platforms with the GDB JIT Interface. The plugin
-/// emits and manages a separate debug object allocation in addition to the
-/// LinkGraph's own allocation and it notifies the debugger when necessary.
+/// adds a copy of the original object file to the LinkGraph, patches the load
+/// addresses into its section headers and registers it with the debugger when
+/// the LinkGraph's allocation is finalized.
 ///
 class LLVM_ABI ELFDebugObjectPlugin : public ObjectLinkingLayer::Plugin {
 public:
@@ -47,36 +39,23 @@ public:
   ///
   ELFDebugObjectPlugin(ExecutionSession &ES, bool RequireDebugSections,
                        Error &Err);
-  ~ELFDebugObjectPlugin() override;
 
-  void notifyMaterializing(MaterializationResponsibility &MR,
-                           jitlink::LinkGraph &G, jitlink::JITLinkContext &Ctx,
-                           MemoryBufferRef InputObj) override;
-
-  Error notifyFailed(MaterializationResponsibility &MR) override;
-  Error notifyRemovingResources(JITDylib &JD, ResourceKey K) override;
-
+  Error notifyFailed(MaterializationResponsibility &MR) override {
+    return Error::success();
+  }
+  Error notifyRemovingResources(JITDylib &JD, ResourceKey K) override {
+    return Error::success();
+  }
   void notifyTransferringResources(JITDylib &JD, ResourceKey DstKey,
-                                   ResourceKey SrcKey) override;
+                                   ResourceKey SrcKey) override {}
 
   void modifyPassConfig(MaterializationResponsibility &MR,
                         jitlink::LinkGraph &LG,
                         jitlink::PassConfiguration &PassConfig) override;
 
 private:
-  ExecutionSession &ES;
-
-  using OwnedDebugObject = std::unique_ptr<DebugObject>;
-  std::map<MaterializationResponsibility *, OwnedDebugObject> PendingObjs;
-  std::map<ResourceKey, std::vector<OwnedDebugObject>> RegisteredObjs;
-
-  std::mutex PendingObjsLock;
-  std::mutex RegisteredObjsLock;
-
   ExecutorAddr RegistrationAction;
   bool RequireDebugSections;
-
-  DebugObject *getPendingDebugObj(MaterializationResponsibility &MR);
 };
 
 } // namespace orc
